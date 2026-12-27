@@ -1,6 +1,6 @@
 import streamlit as st
-from PIL import Image, ImageFilter
-import requests
+from PIL import Image, ImageFilter, ImageOps
+from rembg import new_session, remove
 import io
 import numpy as np
 
@@ -42,43 +42,56 @@ FILTERS = {
 }
 # ──────────────────────────────
 
+@st.cache_resource
+def load_model():
+    # بيتحمل مرة واحدة بس (أول مرة محتاج إنترنت لتنزيل الموديل)
+    return new_session("u2net_human_seg")
+
+
+def load_image(file_bytes):
+    img = Image.open(io.BytesIO(file_bytes))
+    img = ImageOps.exif_transpose(img)  # يظبط اتجاه صور الموبايل
+    img.thumbnail((2000, 2000))         # يصغّر الصور الكبيرة جداً
+    return img.convert("RGBA")
+
+
+@st.cache_data(show_spinner=False, max_entries=10)
+def remove_background(file_bytes):
+    # الكاش بيخلي إزالة الخلفية تحصل مرة واحدة لكل صورة
+    result = remove(load_image(file_bytes), session=load_model())
+    box = result.getchannel("A").getbbox()  # نقص الفراغ الشفاف حوالين الشخص
+    return result.crop(box) if box else result
+
+
 st.title(" ضع نفسك في أي مكان!")
+
+person_file = st.file_uploader("اختر صورة الشخص", type=["png", "jpg", "jpeg"])
+bg_file = st.file_uploader("اختر صورة المكان (تركيا، باريس...)", type=["png", "jpg", "jpeg"])
  
-api_key = st.text_input(" أدخل API Key من remove.bg:", type="password")
- 
-person_file = st.file_uploader("اختر صورة الشخص", type=["png", "jpg"])
-bg_file = st.file_uploader("اختر صورة المكان (تركيا، باريس...)", type=["png", "jpg"])
- 
-if person_file and bg_file and api_key:
-    person_img = Image.open(person_file).convert("RGBA")
-    bg_img = Image.open(bg_file).convert("RGBA")
- 
+if person_file and bg_file:
+    person_img = load_image(person_file.getvalue())
+    bg_img = load_image(bg_file.getvalue())
+
     st.subheader("الصور الأصلية")
     col1, col2 = st.columns(2)
     col1.image(person_img, caption="الشخص")
     col2.image(bg_img, caption="المكان")
- 
-    with st.spinner(" جاري إزالة الخلفية..."):
-        person_file.seek(0)
-        response = requests.post(
-            "https://api.remove.bg/v1.0/removebg",
-            files={"image_file": person_file},
-            data={"size": "auto"},
-            headers={"X-Api-Key": api_key},
-        )
- 
-    if response.status_code == 200:
-        person_no_bg = Image.open(io.BytesIO(response.content)).convert("RGBA")
- 
+
+    try:
+        with st.spinner(" جاري إزالة الخلفية... (أول مرة بتاخد وقت أطول)"):
+            person_no_bg = remove_background(person_file.getvalue())
+    except Exception as e:
+        st.error(f" حصل خطأ أثناء إزالة الخلفية: {e}")
+    else:
         st.subheader(" ضبط الحجم والموضع")
         scale = st.slider("حجم الشخص", 10, 100, 50)
         pos_x = st.slider("الموضع أفقي", 0, 100, 50)
         pos_y = st.slider("الموضع عمودي", 0, 100, 70)
  
         bg_w, bg_h = bg_img.size
-        new_h = int(bg_h * scale / 100)
+        new_h = max(1, int(bg_h * scale / 100))
         ratio = new_h / person_no_bg.size[1]
-        new_w = int(person_no_bg.size[0] * ratio)
+        new_w = max(1, int(person_no_bg.size[0] * ratio))
         person_resized = person_no_bg.resize((new_w, new_h), Image.LANCZOS)
  
         x = int((bg_w - new_w) * pos_x / 100)
@@ -88,7 +101,7 @@ if person_file and bg_file and api_key:
         result.paste(person_resized, (x, y), person_resized)
 
         st.subheader(" اختر فلتراً")
-        choice = st.radio("", list(FILTERS.keys()), horizontal=True)
+        choice = st.radio("الفلتر", list(FILTERS.keys()), horizontal=True, label_visibility="collapsed")
         filtered = result.convert("RGB")
         if FILTERS[choice]:
             filtered = FILTERS[choice](filtered)
@@ -97,11 +110,6 @@ if person_file and bg_file and api_key:
         st.image(filtered)
  
         buf = io.BytesIO()
-        result.convert("RGB").save(buf, format="PNG")
+        filtered.save(buf, format="PNG")
         buf.seek(0)
         st.download_button(" تحميل الصورة", buf, file_name="result.png", mime="image/png")
-    else:
-        st.error(f" خطأ: {response.status_code} - تأكد من صحة الـ API Key")
- 
-elif person_file and bg_file and not api_key:
-    st.warning(" أدخل الـ API Key أولاً!")
